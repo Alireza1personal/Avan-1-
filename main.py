@@ -70,6 +70,44 @@ SEEN_FILE = DATA_DIR / "seen_tokens.txt"
 MAX_PAGES = 15
 MAX_SEEN_KEEP = 8000
 
+_DROP_COUNTS: dict[str, int] = {}
+
+
+def _drop(token: str, reason: str, **extra) -> None:
+    """Record a filtered-out candidate with a short reason (no full payloads)."""
+    _DROP_COUNTS[reason] = _DROP_COUNTS.get(reason, 0) + 1
+    bits = [f"[DROP] {token} {reason}"]
+    for k, v in extra.items():
+        if v is not None and v != "":
+            bits.append(f"{k}={v!r}")
+    print("  " + " ".join(bits))
+
+
+def matched_keyword(text: str, keywords) -> str | None:
+    """Return the first keyword that appears in text (folded), or None."""
+    t = fold_fa(text)
+    for k in keywords:
+        fk = fold_fa(k)
+        if fk and fk in t:
+            return k
+    return None
+
+
+def pagination_cursor(data: dict):
+    """Safely read last_post_date for the next page (new path under pagination.data)."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("last_post_date") is not None:
+        return data.get("last_post_date")
+    pag = data.get("pagination")
+    if isinstance(pag, dict):
+        if pag.get("last_post_date") is not None:
+            return pag.get("last_post_date")
+        d = pag.get("data")
+        if isinstance(d, dict) and d.get("last_post_date") is not None:
+            return d.get("last_post_date")
+    return None
+
 
 # ── persistence ───────────────────────────────────────────────────────
 
@@ -625,26 +663,58 @@ def map_doc_status(rows: dict, desc: str, title: str):
 
 def is_owner_and_format(details: dict, cand: dict):
     """فقط personal + فیلتر سخت. خروجی: message تلگرام + panel_payload برای API."""
-    we = details.get("webengage") or {}
-    if we.get("business_type") != "personal":
-        return None
+    # Divar removed top-level webengage.business_type.
+    # Current signal: sections[BUSINESS_SECTION].widgets[LAZY_SECTION].data.request_data.post_business_type
+    # Non-empty value (e.g. "premium-panel") => business/agency; missing/None/empty => personal.
+    post_business_type = None
+    for section in details.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        if section.get("section_name") != "BUSINESS_SECTION":
+            continue
+        for widget in section.get("widgets") or []:
+            if not isinstance(widget, dict):
+                continue
+            if widget.get("widget_type") != "LAZY_SECTION":
+                continue
+            data = widget.get("data")
+            if not isinstance(data, dict):
+                continue
+            req = data.get("request_data")
+            if not isinstance(req, dict):
+                continue
+            post_business_type = req.get("post_business_type")
+            break
+        break
 
     token = cand["token"]
+    if post_business_type:
+        _drop(token, "not_personal", post_business_type=post_business_type)
+        return None
+
     title = cand["title"] or ""
     district = cand["district"] or ""
     cat_label = cand["catLabel"]
     category = cand["category"]
 
     rows, features, desc = extract_rows_and_desc(details)
-    haystack = f"{title} {desc} {' '.join(rows.values())} {' '.join(features.keys())}"
+    haystack = f"{title} {desc} {' '.join(str(v) for v in rows.values())} {' '.join(features.keys())}"
 
-    if contains_any(haystack, config.AGENCY_KEYWORDS):
+    kw = matched_keyword(haystack, config.AGENCY_KEYWORDS)
+    if kw:
+        _drop(token, "agency_keyword", keyword=kw)
         return None
-    if contains_any(haystack, config.SEEKER_KEYWORDS):
+    kw = matched_keyword(haystack, config.SEEKER_KEYWORDS)
+    if kw:
+        _drop(token, "seeker_keyword", keyword=kw)
         return None
-    if contains_any(haystack, config.ROOMMATE_KEYWORDS):
+    kw = matched_keyword(haystack, config.ROOMMATE_KEYWORDS)
+    if kw:
+        _drop(token, "roommate_keyword", keyword=kw)
         return None
-    if contains_any(haystack, config.LIST_SKIP_KEYWORDS):
+    kw = matched_keyword(haystack, config.LIST_SKIP_KEYWORDS)
+    if kw:
+        _drop(token, "list_skip_keyword", keyword=kw)
         return None
 
     deal_type = map_deal_type(category)
@@ -889,7 +959,7 @@ async def run_scraper() -> None:
                 print(f"     صفحه {page} خالی یا خطا داشت.")
                 break
 
-            last_post_date = data.get("last_post_date") or (data.get("pagination") or {}).get("last_post_date")
+            last_post_date = pagination_cursor(data)
             filtered = extract_candidates(data, cat["category"], cat["label"])
             print(f"     → {len(filtered)} آگهی بعد از فیلتر محله/لیست")
 
@@ -955,6 +1025,11 @@ async def run_scraper() -> None:
 
     save_last_run(run_started)
     save_seen(seen)
+    if _DROP_COUNTS:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(_DROP_COUNTS.items()))
+        print(f"  [DROP SUMMARY] {summary}")
+    else:
+        print("  [DROP SUMMARY] (none)")
     print(f"  وضعیت ذخیره شد (last_run + {len(seen)} توکن)")
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] اسکرپ تمام شد.\n")
 
